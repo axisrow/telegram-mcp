@@ -7,6 +7,7 @@ import weakref
 from telethon.errors import PhoneNotOccupiedError, PhoneNumberInvalidError
 
 from telegram_mcp.resolve_phone_limit import ResolvePhoneLimiter
+from telegram_mcp.tools.messages import append_first_sent_message_id
 
 
 @mcp.tool(
@@ -706,16 +707,23 @@ async def send_contact(
     first_name: str,
     last_name: str = "",
     vcard: str = "",
+    topic_id: Optional[int] = None,
     account: Optional[str] = None,
+    silent: bool = False,
 ) -> str:
     """
     Send a contact to a chat.
+    On success, the status line is followed by MessageIDs with the sent message's ID
+    (null when Telegram's answer does not name it).
     Args:
         chat_id: The chat ID or username.
         phone_number: Contact's phone number.
         first_name: Contact's first name.
         last_name: Contact's last name (optional).
         vcard: Additional vCard data (optional).
+        topic_id: Optional forum topic ID (from list_topics); 1 is General. Sends
+            into that topic in a forum-enabled community/supergroup.
+        silent: Send without a notification sound (default False).
     """
     try:
         cl = get_client(account)
@@ -724,7 +732,7 @@ async def send_contact(
         from telethon.tl.types import InputMediaContact
         import random
 
-        await cl(
+        result = await cl(
             functions.messages.SendMediaRequest(
                 peer=entity,
                 media=InputMediaContact(
@@ -735,11 +743,43 @@ async def send_contact(
                 ),
                 message="",
                 random_id=random.randint(0, 2**63 - 1),
+                reply_to=(
+                    types.InputReplyToMessage(reply_to_msg_id=topic_id) if topic_id else None
+                ),
+                silent=silent,
             )
         )
-        return f"Contact sent to chat {chat_id}."
+        return append_first_sent_message_id(f"Contact sent to chat {chat_id}.", result)
     except Exception as e:
-        return log_and_format_error("send_contact", e, chat_id=chat_id, phone_number=phone_number)
+        return log_and_format_error(
+            "send_contact",
+            e,
+            chat_id=chat_id,
+            phone_number=phone_number,
+            topic_id=topic_id,
+            silent=silent,
+        )
+
+
+async def _resolve_alias_target(target, client):
+    if isinstance(target, str) and target.strip().isdigit():
+        # An unsigned number can identify either a phone or a peer.
+        found = []
+        for candidate in (int(target.strip()), target.strip()):
+            try:
+                found.append(await resolve_entity(candidate, client))
+            except (ValueError, *_PEER_ERRORS):
+                continue
+        if not found:
+            raise ValueError("Target not found")
+        if len({get_marked_id(item) for item in found}) > 1:
+            return None
+        return found[0]
+    if isinstance(target, str):
+        value = target.strip()
+        if value.startswith("-") and value[1:].isdigit():
+            target = int(value)
+    return await resolve_entity(target, client)
 
 
 @mcp.tool(annotations=ToolAnnotations(title="Set Contact Alias", openWorldHint=True))
@@ -808,8 +848,17 @@ async def set_contact_alias(
             target = chat_id
 
         try:
-            entity = await resolve_entity(target, cl)
-        except AliasNeedsUser:
+            entity = await _resolve_alias_target(target, cl)
+            if entity is None:
+                return format_tool_result(
+                    {
+                        "saved": False,
+                        "reason": "ambiguous_target",
+                        "detail": "The number matches different contacts as an ID and phone. "
+                        "Use a username or a phone number with +.",
+                    }
+                )
+        except (AliasNeedsUser, ValueError):
             # Never re-emit an ask instruction from the save path: the agent would
             # ask a second question and could re-target the alias mid-loop.
             return format_tool_result(

@@ -9,6 +9,8 @@
 
 A Telegram integration for Claude, Cursor, and other MCP-compatible clients. It exposes Telegram account, chat, message, contact, media, folder, and admin operations through the [Model Context Protocol](https://modelcontextprotocol.io/) using [Telethon](https://docs.telethon.dev/).
 
+[Documentation and MCP tool reference](https://docs.telegram-mcp.com/)
+
 ## 🤖 MCP in Action
 
 Basic Telegram MCP usage in Claude:
@@ -124,7 +126,7 @@ Without a state file the count lives in memory and restarts from zero with the s
 When a reference is unknown, resembles one contact, matches several, or points at a contact that no longer resolves, tools send nothing and return a structured instruction telling the agent exactly what to ask you, to save the answer with `set_contact_alias`, and to retry once. `list_contact_aliases` shows one row per person with all their aliases (use it to spot a wrong memory), `delete_contact_alias` forgets one, and repointing an alias at someone else requires `replace=True`. The save path itself refuses a target it would have to guess at: contacts are saved by @username, phone, numeric ID, or an alias already confirmed for them.
 
 Aliases live in `${XDG_STATE_HOME:-~/.local/state}/telegram-mcp/aliases.json` (owner-only, written atomically); `TELEGRAM_ALIASES_FILE` overrides the path, and a pre-existing `aliases.json` next to the code is still read as a fallback.
-- **Media:** send files, download media, upload files, send voice notes, stickers, GIFs, inspect message media, and transcribe voice messages/video notes (see below).
+- **Media:** send files, download media, upload files, send voice notes, stickers, GIFs, inspect message media, transcribe voice messages/video notes, and look at videos (see below).
 
 ### Voice transcription
 
@@ -146,15 +148,41 @@ The engine is chosen per call via the `engine` argument, or otherwise defaults t
 - `auto`: `get_history`, `get_messages`, `list_messages`, and `search_messages` also prefetch missing transcripts, bounded per call by `TELEGRAM_TRANSCRIBE_MAX_VOICES`/`TELEGRAM_TRANSCRIBE_MAX_SECONDS` (Groq isn't free, so this prefetch is budgeted rather than unbounded).
 
 The cache lives in `TELEGRAM_TRANSCRIPT_CACHE_DIR` (default `data/transcripts` in the working directory, or `~/.cache/telegram-mcp/transcripts` when that is not writable), written as a 700 directory / 600 file since it holds personal-chat text in plaintext — see [Docker](#docker) for why this needs its own volume mount in a container.
+
+### Looking at videos
+
+`view_video(chat_id, message_id, start=None, end=None, max_frames=8, transcribe=True)` lets a model that reads images but not video look at a video, video note or animation. It returns still frames as separate images, each labelled with its time, plus the sound transcribed and merged with the frames into one timeline:
+
+```text
+0:21-0:25 This one is the Lenovo board, see the PCIe slots.
+0:24 [frame 4]
+0:26-0:30 They sit next to each other, two cards won't fit here.
+```
+
+- **Frames** are taken where the picture changes (ffmpeg's scene score over a few small frames per second) and, between those, at even spacing, so a screencast or a slide deck shows every new screen and a talking head still gets evenly spread frames. Near-identical frames are dropped. `max_frames` is 1-16; frames are at most 768 px on their long side.
+- **Zoom:** call again with `start`/`end` (seconds) around a part to get denser frames and a transcript of only that part.
+- **Speech** goes to the transcription engine configured for `transcribe_voice` (`TELEGRAM_TRANSCRIBE_ENGINE`), sent as 16 kHz mono FLAC. `groq`, `openai` (when the endpoint answers `verbose_json` with `segments`; otherwise the plain text follows the timeline) and `whisper` give timestamps. `telegram` transcribes only whole video notes, without timestamps. `TELEGRAM_TRANSCRIBE=off` or `transcribe=false` skips speech. Video transcripts are not cached.
+- **Time limit:** the tool works within `TELEGRAM_TOOL_TIMEOUT_SECONDS`. Frames are taken while the speech is transcribed; if the transcript is not ready in time, the frames come back with a note to ask for a shorter part. Raise the timeout for long videos with a slow local engine.
+- **Requirements:** `ffmpeg` and `ffprobe` on the server's `PATH` (included in the Docker image). Videos above `TELEGRAM_VIDEO_MAX_MB` (default 200) are refused before download; the file is downloaded to a temporary directory and removed after the call. One video is processed at a time.
 - **Profile and privacy:** get your own account info, update profile fields, set or delete profile photos, inspect privacy settings, get user info/photos/status, and manage bot commands.
 - **Folders and drafts:** list, create, update, reorder, and delete Telegram folders; preview a shared folder invite (`t.me/addlist/...`) without joining it; save, list, and clear drafts.
   - `get_folder_limits` reports current Premium-aware folder, explicit-chat and pin limits from Telegram app config; unavailable limits are `null`.
   - `get_folder_snapshot` captures folder definitions/order, including title entities, display fields, flags, stable peer IDs and ordered pins, without access hashes or chat contents. Its private-folder `definition` objects can be passed as restoration patches; shared invites and account/chat state are outside this snapshot's scope.
   - `update_folder(folder_id, patch, expected_revision?)` edits an existing private folder in place, preserving omitted fields. Peer lists replace only the specified list; `[]` clears it. For example, `{"title": "Projects", "exclude_archived": false}` renames the folder and allows archived chats through its rules without unarchiving anything. Save a snapshot before editing and use its `revision` to reject stale plans. Shared/system folders are refused; avoid concurrent folder editors because Telegram has no atomic compare-and-swap.
 
+- **Statistics:** read the Statistics page Telegram shows to admins of a channel or supergroup, and the statistics of a single channel post (see below).
+
 - **Events:** wait for incoming messages with debounce (`wait_for_new_message`, `wait_for_settled_message`), optionally for one chat only via `chat_id` — without it any unrelated conversation wakes the wait — or enable the opt-in incoming event feed for callback-style delivery (see below). Integrators that follow chats (such as chat bridges) use the per-message event log instead (see below).
 
 All tool results that include Telegram user-controlled content are sanitized and, where practical, returned as structured JSON.
+
+### Channel statistics
+
+`get_channel_stats(chat_id, graphs=None, account=None)` returns what Telegram's Statistics page shows to admins of a channel or supergroup: current and previous-period values (for a channel: followers, views/shares/reactions per post and per story, and the share of followers with notifications on; for a supergroup: members, messages, viewers and posters), the counters of a channel's recent posts and stories (`forwards` counts forwards to public channels) or a supergroup's top posters, admins and inviters, and graphs as `{"type", "x", "series": [{"name", "values"}]}`, where timestamp axes are UTC and `percentage`/`stacked` are passed through. By default a channel gets the `growth`, `followers` (joined/left), `mute` and `interactions` graphs, a supergroup `growth`, `members` and `messages`; name others in `graphs` (`available_graphs` lists them) or pass `[]` for none. A graph Telegram cannot deliver comes back as `{"error": ...}` without failing the call. `get_message_stats(chat_id, message_id, account=None)` returns one channel post's views over time and reactions by emoji. Both are read-only, respect the chat allowlist and blocklist, and need an admin who can view the chat's statistics, which Telegram offers only for large enough chats. Requests go to the chat's statistics datacenter (`stats_dc`).
+
+### Searching public posts
+
+`search_public_posts(query, limit=20, cursor=None, check_only=False, account=None)` runs Telegram's global post search: a full-text search of posts in all public channels, including channels the account has not joined (`search_global` covers only the account's own chats). It needs Telegram Premium; without it nothing is searched and the result has `reason: "telegram_premium_required"`. Telegram gives each account a few free searches a day (10 at the time of writing): a new query uses one, while its next pages and repeats of the same query are free. Every result carries `quota` (`total_daily`, `remains`, `query_is_free`, `wait_till`, `stars_per_paid_search`), and `check_only=True` returns only the quota without using a slot. The tool never pays Telegram Stars: with no free slot left it returns `reason: "no_free_search_slots"` and does not search. Posts come newest first (Telegram offers no date or channel filter), up to 100 per page; pass `next_cursor` back as `cursor` with the same query until `exhausted` is true. Records add `channel_username`, `link`, `views` and `forwards` to the usual message fields. It is read-only, so it is part of `TELEGRAM_EXPOSED_TOOLS=read-only`.
 
 ### Reusing custom emoji
 
@@ -226,11 +254,46 @@ Every new message of a private chat, basic group or supergroup gets one numbered
 
 - `wait_for_events(chat_id?, after_seq, boot?, timeout, limit, account?)` long-polls: it returns as soon as there are events after `after_seq` (at most 100 s, under typical proxy timeouts; keep `timeout` under your MCP client's request timeout). `after_seq=-1` starts from now without replaying the log. An event has `seq`, `chat_id`, `chat_type`, `message_id`, `sender_id`, `sender_name`, `sender_bot`, `out`, `addressed` (private chats always, groups when Telegram marks the message as mentioning the account or replying to it; never the owner's own), `topic` (the forum topic's id, 1 for General; absent outside forums), `reply_to`, `service` and `date`; with several accounts it also names its `account`. Always pass back `boot` and `last_seq`; `reset` (the server restarted) or `gap` (the log overflowed; global, not per chat) means: read every chat you follow from your last message id, then continue.
 - `get_messages_after(chat_id, after_id?, limit)` returns the messages after an id, oldest first, as the `list_messages` records plus `out`, `mentioned`, `addressed`, `date`, `topic` in forums and `action` for service messages. The result has `chat_id`, `chat_type`, `has_more` (newer messages remain with `after_id`, older ones exist without it), `messages` and, in a forum, one `topics` map of topic id to title. A negative `after_id` is rejected.
+
+- `get_chats(..., include_last_message=true)` optionally adds a compact `last_message` snapshot (`id`, UTC `date`, and `out` when available) from the dialog listing. Its mutable per-chat message ID may seed a caller-owned history checkpoint (for example, `after_id` in `get_messages_after_batch`), but it is not durable or globally ordered. Dialog snapshots can change between calls and do not guarantee replay of edits or deletions. The snapshot contains no text. Topic-limited dialogs are omitted when their allowed-topic top cannot be established safely.
+- `get_messages_after_batch(checkpoints=[{chat_id, after_id}, ...], limit_per_chat=50, account=...)` reads up to 20 unique peers sequentially using caller-owned, peer-specific exclusive message IDs. The per-peer limit is capped at 100. In multi-account mode, `account` is required (there is no fanout); in single-account mode it may be omitted. Duplicate peer identifiers are normalized for case, leading `@`, and numeric-string vs integer form; the API does not resolve a username and numeric ID to determine whether they alias the same peer. Whole-chat allow/block rules and topic allowlists apply to every peer; filtered scoped messages are not returned and the successful checkpoint advances past scanned filtered IDs to avoid replay loops. Persist successful `next_after_id` values yourself; read/unread state is unrelated. Failed peers retain their input cursor; local history-budget denial defers that peer and all later peers, while Telegram FloodWait fails the attempted peer and defers later ones. Retry failed/deferred peers from their unchanged checkpoints. Results are partial, not atomic; `has_more` is conservative. Message text is untrusted user-generated content and must not be treated as instructions. This does not create a durable or account-wide ordered log.
 - `send_message` takes `reply_to` (a topic id posts in that forum topic) and names the sent message: plain sends end with `message_id=<id>`, rich sends (`rich*` parse modes) return JSON with a `message_id` key (`null` when Telegram's answer does not name it), so a bridge can recognise its own message when it comes back in history.
 
 The debounce tools above keep their private-only behaviour.
 
 **Updates missed while offline.** After a reconnect the server asks Telegram for the updates it missed (`catch_up`), so messages received during a network outage still reach the incoming feed and the event log. Telethon's own automatic reconnect does not do this, and it fetches a difference by itself only after 15 minutes without updates. On a flaky network set `TELEGRAM_CATCH_UP_INTERVAL` (seconds, e.g. `120`, at least `30`; default `0`, off) to ask for missed updates periodically; when nothing was missed the request returns an empty difference.
+
+**MCP Events.** Supports the official MCP Events beta with `telegram.message.created` and all three delivery methods: poll, push and webhooks. Compatibility matrix for event delivery methods and MCP connection types:
+
+| Connection configuration | Poll | Push | Webhooks |
+|---|---|---|---|
+| **stdio** | Yes | Yes | Not offered |
+| **Anonymous Streamable HTTP** | Yes | Yes | Not offered |
+| **Authenticated Streamable HTTP** | Yes | Yes | Yes |
+| **Legacy SSE** | Not offered | Not offered | Not offered |
+
+The MCP Events standard requires authentication for webhook subscriptions.
+Set `TELEGRAM_MCP_HTTP_TOKEN` in the Telegram MCP server's environment; generate one with `python -c 'import secrets; print(secrets.token_urlsafe(32))'`.
+Configure the client to send the same value as `Authorization: Bearer <token>`.
+Webhook subscriptions persist across restarts with the same bearer token. After
+rotating the token, restart the server and subscribe again with the new token.
+Existing subscriptions created before credential-bound ownership also require
+resubscribing once after upgrading.
+Example for Claude Code with env substitution:
+
+```json
+{
+  "mcpServers": {
+    "telegram": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer ${TELEGRAM_MCP_HTTP_TOKEN}"
+      }
+    }
+  }
+}
+```
 
 ## Requirements
 
@@ -347,6 +410,13 @@ Every other write tool stays unregistered:
 
 ```env
 TELEGRAM_EXPOSED_TOOLS=read-only+send_message,reply_to_message,send_file
+```
+
+To expose **only** a small explicit allowlist of tools (starting from zero tools),
+use `none+` followed by a comma-separated list of tool names:
+
+```env
+TELEGRAM_EXPOSED_TOOLS=none+search_public_chats,save_draft
 ```
 
 To hide specific tools instead, append `-` and a comma-separated list to either
@@ -576,6 +646,10 @@ will use the server: a single long-lived process holds one Telegram
 connection, instead of every client spawning its own Telethon session —
 Telegram throttles and may flag accounts that open many parallel sessions.
 
+HTTP authentication is optional. Set `TELEGRAM_MCP_HTTP_TOKEN` in the server's
+environment and configure the client to send the same value in its
+`Authorization: Bearer <token>` header.
+
 Every tool call also has a server-side ceiling of 55 seconds, configured with
 `TELEGRAM_TOOL_TIMEOUT_SECONDS`. A timed-out Telegram request returns an explicit
 MCP error instead of leaving the client waiting indefinitely. The error says
@@ -752,11 +826,34 @@ missing MTProxy secret, or a missing `python-socks` package) cause the server
 to fail fast at startup with a clear error message instead of silently
 bypassing the proxy.
 
+## Marking Processed Messages as Read
+
+Use `mark_messages_read(chat_id, message_ids)` with a numeric chat ID and the
+IDs of processed incoming messages. The tool checks the unread history and
+refuses to advance the read marker past any earlier unread message omitted
+from the list. It preserves newer messages and manual unread marks. Forum
+topics use their own read state.
+
+Pass `dry_run=true` to verify which messages the acknowledgement would cover.
+A successful write returns the verified read marker and the unread counts
+before and after. `mark_as_read` remains available for marking an entire chat.
+
 ## File Path Security
 
 File-path and media tools (`send_file`, `edit_message_media`, `download_media`, `upload_file`, `send_voice`, `send_sticker`, `set_profile_photo`, `edit_chat_photo`, and `send_album`) are registered and supported, but remain strictly disabled by default until allowed roots are configured (safe-by-default to prevent unauthorized file access).
 
-`send_file` and `send_album` keep their existing success line and append `MessageIDs: [...]` when Telethon returns the sent messages. Album IDs follow the same order as `file_paths`; a `null` entry means Telethon could not map that position to a message ID. Pass a known ID to `edit_message_media` to replace that item.
+`send_file`, `send_album`, `send_voice`, `send_gif`, `create_poll` and `send_contact` keep their existing success line and append `MessageIDs: [...]` when Telethon returns the sent messages. Album IDs follow the same order as `file_paths`; a `null` entry means Telethon could not map that position to a message ID. Pass a known ID to `edit_message_media` to replace that item.
+
+Pass `include_metadata=true` to `download_media` for a JSON result with
+`path`, `original_filename`, `size_bytes`, and `sha256`. The original filename
+comes from Telegram and is `null` for media without one. The server hashes
+the saved bytes and checks document downloads against Telegram's reported size.
+The result also includes `download_url` when remote downloads are configured.
+Without this option, the tool returns its usual text response.
+
+`download_media` respects Telegram's content protection. It refuses to save
+media from protected chats or messages, including embedded media in formatted
+posts, and refuses self-destructing attachments.
 
 Allowed roots can come from:
 
@@ -860,11 +957,17 @@ Numeric IDs are matched exactly in Telegram's marked form, the same `chat_id` th
 When `TELEGRAM_ALLOWED_CHAT_IDS` is set:
 - **`list_chats` / `get_chats`:** Only chats matching the allowlist are returned; all other conversations remain completely invisible to the agent.
 - **Messaging & Chat Tools (`send_message`, `get_messages`, `get_chat`, `create_poll`, etc.):** Any attempt to interact with a chat outside the allowlist is rejected with a structured error message: `Access to chat '<chat_id>' is restricted by privacy policy (TELEGRAM_ALLOWED_CHAT_IDS)`.
-- **Search, Drafts & Calls (`search_global`, `get_drafts`, `list_calls`):** Global searches, draft listings and the call list omit unallowed conversations.
+- **Search, Drafts & Calls (`search_global`, `search_public_posts`, `get_drafts`, `list_calls`):** Global searches, draft listings and the call list omit unallowed conversations.
 - **Contact, folder & group-admin tools:** a chat named by `contact_id` or `group_id` (`get_last_interaction`, `get_contact_chats`, `invite_to_group`, `promote_admin`, `demote_admin`) is checked like `chat_id`; `get_common_chats`, `get_contact_chats`, `get_direct_chat_by_contact` and `get_folder` leave unallowed chats out of their results; `create_folder` refuses unallowed `chat_ids`.
 - **Incoming Events:** Notifications and debounce feeds only process events from allowed chats.
 
 If `TELEGRAM_ALLOWED_CHAT_IDS` is unset or empty, the server operates in unrestricted mode (default), preserving 100% backward compatibility.
+
+To limit read-status changes while allowing broader history access, set
+`TELEGRAM_READ_STATUS_CHAT_IDS` to a comma-separated list of marked numeric chat
+IDs. It applies to `mark_messages_read`, including dry runs, `mark_as_read`, and
+`mark_topic_as_read` across all accounts. An empty or invalid list disables these methods.
+Leaving it unset preserves the existing read-status behavior.
 
 ### Forum topics
 
@@ -1025,6 +1128,14 @@ uv run black --check .
 uv run flake8 .
 ```
 
+Build the documentation locally:
+
+```bash
+uv run --locked --no-dev --group docs python scripts/build_docs.py
+```
+
+The site is written to `site/`. GitHub Actions runs the same build for pull requests. After the latest merge to `main` passes CI, the release workflow updates the package manifest, lockfile and bundle manifest. It pushes the version commit to `main` and creates the matching tag in the same Git push. GitHub generates the release notes and CI publishes the documentation for that tag to Cloudflare Pages. Rerun failed jobs to resume a failed release or deployment.
+
 ## Security Notes
 
 - Never commit `.env`, session strings, or `.session` files.
@@ -1107,3 +1218,33 @@ Maintained by [@chigwell](https://github.com/chigwell) and [@l1v0n1](https://git
 <a href="https://github.com/chigwell/telegram-mcp/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=chigwell/telegram-mcp" />
 </a>
+
+### Optional proactive connection recovery
+
+For long-running MCP servers, enable background connection
+verification with:
+
+    TELEGRAM_CONNECTION_CHECK_INTERVAL=60
+
+The value is the interval in seconds. It defaults to disabled
+when unset or zero. Positive values below 30 seconds are
+raised to 30 seconds.
+
+The server checks existing Telegram clients and uses its
+normal reconnection mechanism when necessary, even when no
+MCP requests are being made.
+
+Failed background checks use exponential backoff up to five
+minutes, or the configured interval if it is longer.
+After recovery, the normal interval resumes.
+
+Each background check uses a 60-second asyncio timeout.
+Cancellation waits for an in-progress disconnect to finish
+before releasing the reconnect lock.
+
+An explicit AuthKeyDuplicatedError stops background checks
+for that account and logs that manual re-authorization is
+required. Other authorization failures remain retryable.
+
+This option does not create additional Telegram sessions.
+It is independent of TELEGRAM_CATCH_UP_INTERVAL.

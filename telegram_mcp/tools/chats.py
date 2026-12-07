@@ -2,12 +2,18 @@
 
 import secrets
 import struct
+import logging
+from datetime import timezone
 
-from telethon.errors import BotMethodInvalidError
+from telethon.errors import BotMethodInvalidError, FloodWaitError
 from telethon.tl.tlobject import TLObject, TLRequest
 
 from telegram_mcp.runtime import *
-from telegram_mcp.tools.messages import in_allowed_topics, topic_thread_kwargs
+from telegram_mcp.tools.messages import (
+    in_allowed_topics,
+    message_topic_id,
+    topic_thread_kwargs,
+)
 
 # Recent messages get_chat looks through for the last one of a chat's allowed topics
 # when they cannot be read as one thread (General, or several topics).
@@ -161,9 +167,21 @@ class CreateForumTopicRequest(TLRequest):
 
 @mcp.tool(annotations=ToolAnnotations(title="Get Chats", openWorldHint=True, readOnlyHint=True))
 @with_account(readonly=True)
-async def get_chats(account: Optional[str] = None, page: int = 1, page_size: int = 20) -> str:
+async def get_chats(  # noqa: C901
+    account: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 20,
+    include_last_message: bool = False,
+) -> str:
     """
     Get a paginated list of chats.
+    Set include_last_message=true to add a text-free dialog snapshot containing
+    message id, UTC date, and out when available. This mutable per-chat snapshot
+    ID may seed a caller-owned history checkpoint (for example, as after_id in
+    get_messages_after_batch); it is not durable or globally ordered. Dialog
+    snapshots can change between calls and do not guarantee replay of edits or
+    deletions. Restricted forums use allowed-topic tops and omit metadata if
+    that query cannot be resolved.
     Args:
         page: Page number (1-indexed).
         page_size: Number of chats per page.
@@ -175,13 +193,27 @@ async def get_chats(account: Optional[str] = None, page: int = 1, page_size: int
         cl = get_client(account)
         await ensure_connected(cl)
         try:
-            dialogs = await cl.get_dialogs()
+            if include_last_message:
+                # Iterate lazily so page numbers do not require materializing every
+                # dialog; Telethon's Dialog.message is the dialog-page snapshot.
+                dialogs = []
+                async for dialog in cl.iter_dialogs():
+                    if not (
+                        is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
+                    ) or is_chat_allowed(get_marked_id(dialog.entity), dialog.entity):
+                        dialogs.append(dialog)
+                        if len(dialogs) >= page * page_size:
+                            break
+            else:
+                dialogs = await cl.get_dialogs()
         except BotMethodInvalidError:
             return (
                 "Listing chats/dialogs is not supported for bot accounts "
                 "(Telegram API restriction: bots cannot fetch dialog lists)."
             )
-        if is_chat_allowlist_enabled() or is_chat_blocklist_enabled():
+        if not include_last_message and (
+            is_chat_allowlist_enabled() or is_chat_blocklist_enabled()
+        ):
             dialogs = [d for d in dialogs if is_chat_allowed(get_marked_id(d.entity), d.entity)]
         start = (page - 1) * page_size
         end = start + page_size
@@ -189,6 +221,7 @@ async def get_chats(account: Optional[str] = None, page: int = 1, page_size: int
             return "Page out of range."
         chats = dialogs[start:end]
         records = []
+        allowed_top_cache = {}
         for dialog in chats:
             entity = dialog.entity
             title = getattr(entity, "title", None)
@@ -196,12 +229,67 @@ async def get_chats(account: Optional[str] = None, page: int = 1, page_size: int
                 # Match list_chats: users are titled by first + last name
                 # (empty/None parts are skipped, so "Bob" stays "Bob").
                 title = person_name(entity) or "Unknown"
-            records.append(
-                {
-                    "chat_id": get_marked_id(entity),
-                    "title": sanitize_name(title),
-                }
-            )
+            record = {
+                "chat_id": get_marked_id(entity),
+                "title": sanitize_name(title),
+            }
+            if include_last_message:
+                allowed_topics = get_allowed_topics(record["chat_id"], entity)
+                msg = getattr(dialog, "message", None)
+                if allowed_topics is not None and getattr(entity, "forum", False):
+                    key = record["chat_id"]
+                    if key not in allowed_top_cache:
+                        try:
+                            topics_result = await cl(
+                                functions.messages.GetForumTopicsByIDRequest(
+                                    peer=entity, topics=sorted(allowed_topics)
+                                )
+                            )
+                            topic_rows = getattr(topics_result, "topics", None) or []
+                            topic_messages = getattr(topics_result, "messages", None) or []
+                            by_id = {m.id: m for m in topic_messages}
+                            candidates = []
+                            for topic in topic_rows:
+                                top = by_id.get(getattr(topic, "top_message", None))
+                                if (
+                                    top is not None
+                                    and message_topic_id(top, True) in allowed_topics
+                                ):
+                                    candidates.append(top)
+                            allowed_top_cache[key] = max(
+                                candidates,
+                                key=lambda m: (
+                                    getattr(m, "date", None),
+                                    getattr(m, "id", 0),
+                                ),
+                                default=None,
+                            )
+                        except FloodWaitError:
+                            raise
+                        except Exception:
+                            logging.getLogger("telegram_mcp").warning(
+                                "Could not resolve allowed-topic last-message snapshot; "
+                                "omitting metadata."
+                            )
+                            allowed_top_cache[key] = None
+                    msg = allowed_top_cache[key]
+                elif allowed_topics is not None:
+                    msg = None
+                if (
+                    msg is not None
+                    and getattr(msg, "id", None) is not None
+                    and getattr(msg, "date", None) is not None
+                ):
+                    message_date = msg.date
+                    if message_date.tzinfo is None:
+                        message_date = message_date.replace(tzinfo=timezone.utc)
+                    message_date = (
+                        message_date.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+                    )
+                    record["last_message"] = {"id": int(msg.id), "date": message_date}
+                    if hasattr(msg, "out"):
+                        record["last_message"]["out"] = bool(msg.out)
+            records.append(record)
         return format_tool_result(records)
     except Exception as e:
         return log_and_format_error("get_chats", e)
@@ -258,8 +346,8 @@ async def list_topics(
     Retrieve forum topics from a supergroup with the forum feature enabled.
 
     Note for LLM: Send into a topic by passing Topic ID as topic_id to send_file /
-    send_album / send_voice / send_sticker / send_gif, or as message_id to
-    reply_to_message for text.
+    send_album / send_voice / send_sticker / send_gif / create_poll / send_contact /
+    send_scheduled_message, or as message_id to reply_to_message for text.
 
     Args:
         chat_id: The forum-enabled supergroup ID or username.
@@ -376,6 +464,9 @@ async def mark_topic_as_read(
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
+        marked_chat_id = get_marked_id(entity)
+        if policy_error := read_status_policy_error(marked_chat_id):
+            return policy_error
 
         if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
             return "The specified chat is not a supergroup."
@@ -397,6 +488,8 @@ async def mark_topic_as_read(
         if not top_message:
             return f"Topic {topic_id} has no top message."
 
+        if policy_error := read_status_policy_error(marked_chat_id):
+            return policy_error
         await cl(
             functions.messages.ReadDiscussionRequest(
                 peer=entity,
@@ -997,7 +1090,7 @@ async def get_chat(chat_id: Union[int, str], account: Optional[str] = None) -> s
             # any: one thread is read directly, General or several topics from a short
             # window of the chat.
             allowed_topics = get_allowed_topics(chat_id, entity)
-            thread = topic_thread_kwargs(allowed_topics)
+            thread = topic_thread_kwargs(entity, allowed_topics)
             window = 1 if allowed_topics is None or thread else LAST_MESSAGE_TOPIC_WINDOW
             last_messages = [
                 msg
