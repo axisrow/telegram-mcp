@@ -27,6 +27,7 @@ from mcp.client.auth import PKCEParameters
 from mcp.server.fastmcp import Context, FastMCP
 from telethon.tl import types
 
+from telegram_mcp.enrollment_session import mask_phone
 from telegram_mcp.github_callback import Diagnostic, GitHubCallback
 from telegram_mcp.qr_login import wait_for_scan
 
@@ -36,15 +37,6 @@ OWNER = 101
 ACCOUNT = 202
 CHAT = 303
 COOKIE = "__Host-enrollment"
-
-
-def mask_phone(grouped: str) -> str:
-    """Preserve the punctuation of an already formatted international number."""
-    digits = [i for i, char in enumerate(grouped) if char.isdigit()]
-    if not grouped.startswith("+") or len(digits) < 4:
-        raise ValueError("Invalid fixture")
-    hidden = set(digits[1:-2])
-    return "".join("*" if i in hidden else char for i, char in enumerate(grouped))
 
 
 class MockTelegram:
