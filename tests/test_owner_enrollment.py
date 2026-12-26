@@ -96,11 +96,13 @@ async def test_resume_once(tmp_path, monkeypatch, caplog, lost):
         flow = demo.active
         browser, url = call.browser, call.url
         page = await browser.get(url)
+        assert "GitHub account · unknown" in page.text
         assert "HttpOnly" in page.headers["set-cookie"]
         assert (await browser.get(url)).text == page.text  # app switch
         secrets = [flow.browser, flow.state, flow.csrf, flow.pkce.code_verifier]
         github = dict(form(page), action="github")
         page = await browser.post(url, data=github)
+        assert "GitHub account · fixture-owner" in page.text
         assert "+1 ***-***-**23" in page.text and "202-555-0123" not in page.text
         assert not call.task.done() and not flow.telegram.reads
         assert (await browser.post(url, data=github)).status_code == 403
