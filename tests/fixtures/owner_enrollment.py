@@ -16,9 +16,10 @@ import base64
 import hashlib
 import secrets
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 from uuid import UUID
 
 import httpx
@@ -26,6 +27,7 @@ from mcp.client.auth import PKCEParameters
 from mcp.server.fastmcp import Context, FastMCP
 from telethon.tl import types
 
+from telegram_mcp.github_callback import Diagnostic, GitHubCallback
 from telegram_mcp.qr_login import wait_for_scan
 
 # Public synthetic fixtures. Neither identity nor the read scope comes from the browser.
@@ -69,11 +71,35 @@ class MockTelegram:
         return "Synthetic message"
 
 
+class MockGitHub:
+    def __init__(self, account, challenge):
+        self.account = account
+        self.challenge = challenge
+        self.revoked = False
+
+    def exchange(self, code, verifier):
+        digest = hashlib.sha256(verifier.encode()).digest()
+        if (
+            code != "fixture+code"
+            or base64.urlsafe_b64encode(digest).decode().rstrip("=") != self.challenge
+        ):
+            raise ValueError
+        return "fixture-token"
+
+    def identity(self, token):
+        return self.account, "fixture-owner"
+
+    def revoke(self, token):
+        self.revoked = True
+
+
 class Enrollment:
     """One browser, one owner gate, one simulated Telegram approval."""
 
     def __init__(self, url, github_id, telegram):
         self.url = url
+        self.callback = None
+        self.diagnostic = Diagnostic("callback", "pending")
         self.github_id = github_id
         self.telegram = telegram
         self.deadline = asyncio.get_running_loop().time() + TTL_SECONDS
@@ -99,6 +125,7 @@ class Enrollment:
             <style>body{{font:18px system-ui;margin:1rem}}button{{font:inherit;
             padding:1rem;width:100%;margin-bottom:1rem}}</style>
             <h1>Simulation only</h1>
+            <p>GitHub account · {self.diagnostic.login or "unknown"}</p>
             <p>Read one synthetic message from account {ACCOUNT}, chat {CHAT}.</p>
             <form method="post">
             <input type="hidden" name="state" value="{self.state}">
@@ -112,20 +139,21 @@ class Enrollment:
         return response
 
     def close(self, status):
+        self.callback = None
         self.stage = status
         self.browser = self.pkce = self.challenge = self.state = self.csrf = None
         self.owner_checked.set()
         self.telegram.decision.set()
 
-    def check_owner(self):
-        # Simulated provider exchange. Only the server knows the verifier and numeric ID.
-        digest = hashlib.sha256(self.pkce.code_verifier.encode()).digest()
+    def check_owner(self, request):
+        # Simulate the redirect in memory so no client logs the callback URL.
+        provider = MockGitHub(self.github_id, self.challenge)
         self.pkce = None
-        return (
-            base64.urlsafe_b64encode(digest).decode().rstrip("=") == self.challenge
-            and type(self.github_id) is int
-            and self.github_id == OWNER
+        query = urlencode({"code": "fixture+code", "state": self.state, "extension": "ok"})
+        self.diagnostic = self.callback.finish(
+            query, request.headers["cookie"].removeprefix(f"{COOKIE}="), provider
         )
+        return self.diagnostic.outcome == "verified" and provider.revoked
 
     def submit(self, request):
         fields = parse_qs(request.content.decode("ascii", "replace"), keep_blank_values=True)
@@ -137,7 +165,7 @@ class Enrollment:
         if fields != {"action": [self.stage]}:
             return httpx.Response(403, text="Enrollment request refused.")
         if self.stage == "github":
-            if not self.check_owner():
+            if not self.check_owner(request):
                 self.close("denied")
                 return httpx.Response(403, text="Owner check failed")
             self.stage = "telegram"
@@ -156,6 +184,13 @@ class Enrollment:
             return httpx.Response(410, text="Enrollment expired or already used.")
         if request.method == "GET" and self.browser is None:
             self.browser = secrets.token_urlsafe()
+            self.callback = GitHubCallback(
+                owner_id=OWNER,
+                state=self.state,
+                cookie=self.browser,
+                verifier=self.pkce.code_verifier,
+                deadline=time.monotonic() + (self.deadline - asyncio.get_running_loop().time()),
+            )
             return self.page()
         if self.browser is None or request.headers.get("cookie") != f"{COOKIE}={self.browser}":
             return httpx.Response(403, text="Enrollment request refused.")
