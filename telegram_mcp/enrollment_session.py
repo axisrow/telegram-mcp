@@ -80,6 +80,13 @@ class Staging:
         )
         return receipt
 
+    def quarantine(self, client):
+        """Retain only the key needed for recovery, outside the read/approval path."""
+        session = StringSession.save(client.session)
+        if not session:
+            raise ValueError("No recovery session")
+        self._write(self.path.with_name("recovery.json"), {"session": session})
+
     def _write(self, path, record):
         _check_private(path.parent, stat.S_ISDIR)
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as f:

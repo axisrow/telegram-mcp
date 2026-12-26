@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import io
+import logging
 import re
 import secrets
 import time
@@ -19,6 +20,7 @@ from telegram_mcp.enrollment_session import masked_number
 from telegram_mcp.github_callback import GitHubCallback
 from telegram_mcp.qr_login import wait_for_scan
 
+logger = logging.getLogger(__name__)
 COOKIE = "__Host-owner"
 HEADERS = {
     "Cache-Control": "no-store",
@@ -143,7 +145,7 @@ class Enrollment:
     async def _start_telegram(self, method):
         self.client = self.create_client()
         await self.client.connect()
-        if await self.client.is_user_authorized():
+        if await self.client.get_me() is not None:
             raise PermissionError
         self.fresh = True
         if method == "phone":
@@ -245,12 +247,47 @@ class Enrollment:
                 else:
                     async with asyncio.timeout(remaining):
                         response = await self._route(Request(scope, receive))
+            except asyncio.CancelledError:
+                # Do not accept another request after an interrupted sign-in.
+                self.done = True
+                raise
             except TimeoutError:
                 response = self._stop("Enrollment expired", 410)
             except Exception:
                 response = self._stop("Enrollment failed", 403)
             response.headers.update(HEADERS)
             await response(scope, receive, send)
+
+    def _unconfirmed(self, client):
+        warning = "Revoke only the new Telegram device in Settings > Devices."
+        self.receipt = {
+            "status": "revocation_unconfirmed",
+            "mcp_enabled": False,
+            "warning": warning,
+        }
+        logger.warning("revocation_unconfirmed — %s", warning)
+        try:
+            self.staging.quarantine(client)
+        except Exception:
+            logger.warning("Could not save protected recovery material.")
+
+    async def _revoke_fresh(self, client):
+        # A cancelled sign_in can leave Telethon's cached _authorized flag false.
+        try:
+            async with asyncio.timeout(10):
+                try:
+                    me = await client.get_me()
+                except errors.UnauthorizedError:
+                    return
+                if me is None or await client.log_out() is True:
+                    return
+        except asyncio.CancelledError:
+            self._unconfirmed(client)
+            raise
+        except Exception:
+            # Transport and RPC failures cannot establish remote revocation.
+            pass
+        self._unconfirmed(client)
 
     async def close(self):
         self.done = True
@@ -264,10 +301,14 @@ class Enrollment:
         if self.client:
             client, self.client = self.client, None
             try:
-                if self.fresh and not self.receipt and await client.is_user_authorized():
-                    await client.log_out()
+                if self.fresh and self.receipt is None:
+                    await self._revoke_fresh(client)
             finally:
-                await client.disconnect()
+                try:
+                    async with asyncio.timeout(10):
+                        await client.disconnect()
+                except Exception:
+                    logger.warning("Telegram disconnect failed during enrollment cleanup.")
 
 
 class _Server(uvicorn.Server):

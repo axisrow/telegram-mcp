@@ -33,6 +33,10 @@ Open the configured origin in one browser. The listener accepts loopback HTTPS o
 
 Use the code delivered by Telegram or scan the QR from **another** signed-in device and check approval. Neither SMS delivery nor same-device scanning is assumed. Enter any two-step password only in the protected form. Completion, cancellation, failure or the ten-minute deadline closes the listener. A QR can expire sooner. Start a fresh transaction after failure.
 
+## Interrupted sign-in
+
+A failed or cancelled fresh sign-in triggers a new Telegram identity lookup. If logout cannot be confirmed, the operator receives `revocation_unconfirmed` with MCP disabled. In Telegram Settings → Devices, verify and revoke **only the new device**. Check the warning even if the browser already closed or showed cancellation. A private `recovery.json` may remain for manual recovery. It is a full credential, never an approved session. Keep it protected and remove it after confirming revocation. Existing files are never replaced.
+
 ## Separate read approval
 
 The receipt reports `authorized_pending_scope`, the verified Telegram account ID, a masked number and `mcp_enabled=False`. The private `pending.json` file contains a **full account credential**. Never return it, log it or load it into the general MCP server. After an abrupt process or machine failure, inspect the private directory for incomplete files and check Telegram Devices for an unwanted authorization. Disconnecting alone does not revoke a Telegram session.

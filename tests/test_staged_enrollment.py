@@ -26,6 +26,7 @@ def flow(tmp_path, monkeypatch):
     monkeypatch.setattr(StringSession, "save", lambda session: "fixture-session")
     tg = AsyncMock()
     tg.is_user_authorized.return_value = False
+    tg.log_out.return_value = True
     tg.get_me.return_value = types.User(id=202, phone=PHONE[1:], bot=False)
     tg.send_code_request.return_value = SimpleNamespace(phone_code_hash="fixture-hash")
     tg.qr_login.return_value = SimpleNamespace(
@@ -48,11 +49,17 @@ def flow(tmp_path, monkeypatch):
     provider = GitHubApp(
         "fixture", "fixture-secret", ORIGIN + "/callback", transport=httpx.MockTransport(github)
     )
+
+    def fresh_client():
+        # Fresh before sign-in. Later get_me calls see the simulated server state.
+        tg.get_me.side_effect = [None, tg.get_me.return_value, tg.get_me.return_value]
+        return tg
+
     app = ui.Enrollment(
         origin=ORIGIN,
         github=provider,
         phone=PHONE,
-        create_client=Mock(return_value=tg),
+        create_client=Mock(side_effect=fresh_client),
         staging=Staging(tmp_path),
         **BINDING,
     )
@@ -130,13 +137,15 @@ async def test_no_staging(flow, case, caplog):
     app, tg = flow.app, flow.tg
     await login(flow)
     if case == "existing":
-        tg.is_user_authorized.return_value = True
+        app.create_client = Mock(return_value=tg)
     await submit(app, "phone")
     if case == "expired":
         app.deadline = 0
     if case == "wrong-account":
         tg.get_me.return_value.id = 999
-        tg.is_user_authorized.return_value = True
+    elif case != "existing":
+        tg.get_me.side_effect = None
+        tg.get_me.return_value = None
     if case == "provider":
         tg.sign_in.side_effect = RuntimeError("private-error")
     result = await submit(app, "cancel" if case == "cancel" else "code", value="fixture-otp")
@@ -410,3 +419,81 @@ def test_client_factory_isolated_sessions(monkeypatch):
     assert constructor.call_args.kwargs["device_model"] == "synthetic-device"
     assert constructor.call_args.kwargs["receive_updates"]
     assert constructor.call_args.kwargs["request_retries"] >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "revoked",
+        "absent",
+        "unauthorized",
+        "lookup_error",
+        "logout_false",
+        "logout_error",
+        "storage_error",
+    ],
+)
+async def test_interrupted_sign_in_cleanup(flow, case, monkeypatch, caplog):
+    app, tg = flow.app, flow.tg
+    interrupted = asyncio.Event()
+
+    async def sign_in(**kwargs):
+        interrupted.set()
+        await asyncio.Event().wait()
+
+    async def serve(server):
+        await login(flow)
+        await submit(app, "phone")
+        tg.sign_in.side_effect = sign_in
+        task = asyncio.create_task(submit(app, "code", value="fixture-otp"))
+        await asyncio.wait_for(interrupted.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # The server may have committed login even though Telethon still caches False.
+        assert not await tg.is_user_authorized()
+        assert app.done and await server.on_tick(1)
+        _simulate_cleanup(flow, case, monkeypatch)
+
+    monkeypatch.setattr(ui._Server, "serve", serve)
+    receipt = await ui.serve_once(
+        app, certfile="test", keyfile="test", approved_ports=range(43443, 43444)
+    )
+    await app.close()  # cleanup is idempotent
+    tg.disconnect.assert_awaited_once()
+    assert tg.log_out.await_count == (case not in ("absent", "unauthorized", "lookup_error"))
+    recovery = app.staging.path.with_name("recovery.json")
+    assert not app.staging.path.exists()
+    assert not app.staging.path.with_name("scope.json").exists()
+    if case in ("revoked", "absent", "unauthorized"):
+        assert receipt is None and not recovery.exists()
+    else:
+        assert receipt["status"] == "revocation_unconfirmed"
+        assert receipt["mcp_enabled"] is False
+        assert "new Telegram device" in receipt["warning"]
+        if case != "storage_error":
+            assert recovery.stat().st_mode & 0o777 == 0o600
+            assert json.loads(recovery.read_text()) == {"session": "fixture-session"}
+        else:
+            assert not recovery.exists()
+    for sensitive in ("private-", "fixture-session", "fixture-otp", PHONE[1:]):
+        assert sensitive not in caplog.text + str(receipt)
+
+
+def _simulate_cleanup(flow, case, monkeypatch):
+    app, tg = flow.app, flow.tg
+    tg.get_me.side_effect = None
+    if case == "absent":
+        tg.get_me.return_value = None
+    if case == "unauthorized":
+        tg.get_me.side_effect = errors.UnauthorizedError(request=None, message="fixture")
+    if case == "lookup_error":
+        tg.get_me.side_effect = OSError("private-provider-error")
+    if case in ("logout_false", "storage_error"):
+        tg.log_out.return_value = False
+    if case == "logout_error":
+        tg.log_out.side_effect = OSError("private-provider-error")
+        tg.disconnect.side_effect = OSError("private-disconnect-error")
+    if case == "storage_error":
+        monkeypatch.setattr(app.staging, "_write", Mock(side_effect=OSError("private-path")))
