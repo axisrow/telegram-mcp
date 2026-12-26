@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import session_string_generator
+from telegram_mcp.qr_login import _seconds_until_expiry
 
 
 class _NS:
@@ -59,14 +60,14 @@ def test_seconds_until_expiry_handles_naive_and_aware():
     naive = datetime(2999, 1, 1)
     aware = datetime.now(timezone.utc) + timedelta(seconds=30)
 
-    assert session_string_generator._seconds_until_expiry(_NS(naive)) > 1.0
-    assert session_string_generator._seconds_until_expiry(_NS(aware)) > 1.0
+    assert _seconds_until_expiry(_NS(naive)) > 1.0
+    assert _seconds_until_expiry(_NS(aware)) > 1.0
 
 
 def test_seconds_until_expiry_never_below_one():
     past = datetime.now(timezone.utc) - timedelta(seconds=10)
 
-    assert session_string_generator._seconds_until_expiry(_NS(past)) == 1.0
+    assert _seconds_until_expiry(_NS(past)) == 1.0
 
 
 def test_qr_login_returns_on_first_successful_scan():

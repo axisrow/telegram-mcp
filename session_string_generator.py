@@ -26,7 +26,6 @@ import getpass
 import io
 import os
 import sys
-from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from telethon import errors
@@ -34,6 +33,7 @@ from telethon.sessions import StringSession
 from telethon.sync import TelegramClient
 from telegram_mcp.account_labels import canonical_account_label
 from telegram_mcp.client_identity import client_identity_kwargs
+from telegram_mcp.qr_login import wait_for_scan
 from telegram_mcp.install_guard import UnsafeInstallationError, assert_safe_distribution
 
 # How many times the QR code is regenerated after expiry before giving up.
@@ -120,22 +120,13 @@ def _render_qr(qr) -> None:
     print("Waiting for you to scan...")
 
 
-def _seconds_until_expiry(qr) -> float:
-    """Seconds left before this QR token expires, with a small safety margin."""
-    expires = qr.expires
-    if expires.tzinfo is None:
-        expires = expires.replace(tzinfo=timezone.utc)
-    remaining = (expires - datetime.now(timezone.utc)).total_seconds()
-    return max(1.0, remaining - 1.0)
-
-
 def _qr_login(client: TelegramClient) -> None:
     qr = client.qr_login()
     _render_qr(qr)
 
     for _ in range(_QR_MAX_REFRESHES):
         try:
-            client.loop.run_until_complete(qr.wait(timeout=_seconds_until_expiry(qr)))
+            client.loop.run_until_complete(wait_for_scan(qr))
             return
         except asyncio.TimeoutError:
             client.loop.run_until_complete(qr.recreate())
