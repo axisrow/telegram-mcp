@@ -34,6 +34,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+enrollment = ["phonenumberslite>=9.0", "starlette>=0.40", "uvicorn>=0.30"]
 # Required only when TELEGRAM_PROXY_TYPE is set to socks5/socks4/http.
 proxy = [
     "python-socks>=2.4.3",
@@ -73,6 +74,7 @@ docs = [
     "pygments>=2.20",
 ]
 dev = [
+    "phonenumberslite>=9.0",
     "black>=25.9.0",
     "flake8>=7.3.0",
     "httpx2>=2.14.0",
