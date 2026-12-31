@@ -22,7 +22,12 @@ BINDING = dict(owner_id=101, account_id=202)
 
 
 @pytest.fixture
-def flow(tmp_path, monkeypatch):
+def github_login():
+    return "verified-test"
+
+
+@pytest.fixture
+def flow(tmp_path, monkeypatch, github_login):
     monkeypatch.setattr(StringSession, "save", lambda session: "fixture-session")
     tg = AsyncMock()
     tg.is_user_authorized.return_value = False
@@ -41,7 +46,7 @@ def flow(tmp_path, monkeypatch):
         if request.url == "https://github.com/login/oauth/access_token":
             return httpx.Response(200, json={"access_token": "fixture-token"})
         if request.url == "https://api.github.com/user":
-            return httpx.Response(200, json={"id": 101, "login": "verified-test"})
+            return httpx.Response(200, json={"id": 101, "login": github_login})
         if request.url == "https://api.github.com/applications/fixture/token":
             return httpx.Response(204)
         raise AssertionError("Unexpected provider route")
@@ -246,7 +251,8 @@ async def test_listener_cleanup_without_binding(flow, monkeypatch, case):
 
 
 @pytest.mark.asyncio
-async def test_mobile_entry_point(flow, monkeypatch):
+@pytest.mark.parametrize("github_login", ["verified-test", "w" * 39])
+async def test_mobile_entry_point(flow, monkeypatch, github_login):
     """Drive serve_once through mobile Chromium with ASGI in place of the TLS socket."""
     if not os.environ.get("TEST_CHROMIUM"):
         pytest.skip("Set TEST_CHROMIUM to run the optional Playwright check")
@@ -302,12 +308,15 @@ async def test_mobile_entry_point(flow, monkeypatch):
                 await context.set_offline(True)
                 await context.route("**/*", intercept)
                 page = await context.new_page()
+                width = page.viewport_size["width"]
                 page.set_default_timeout(15000)
                 await page.goto(ORIGIN + "/")
                 for _ in range(2):
                     await page.get_by_text("Continue fixture").click()
-                await page.get_by_text("GitHub · verified-test").wait_for()
-                assert "verified-test" in await page.content()
+                await page.get_by_text(f"GitHub · {github_login}").wait_for()
+                assert github_login in await page.content()
+                # Mobile Chromium can enlarge innerWidth and zoom out to fit overflowing text.
+                assert await page.evaluate("document.documentElement.scrollWidth") <= width
                 assert PHONE[1:] not in await page.content()
                 await page.get_by_text("Request Telegram code").tap()
                 for label, secret in [
@@ -315,9 +324,7 @@ async def test_mobile_entry_point(flow, monkeypatch):
                     ("Telegram two-step password", "fixture-password"),
                 ]:
                     await page.get_by_label(label).wait_for()
-                    assert await page.evaluate(
-                        "document.documentElement.scrollWidth <= innerWidth"
-                    )
+                    assert await page.evaluate("document.documentElement.scrollWidth") <= width
                     await page.get_by_label(label).fill(secret)
                     async with page.expect_navigation():
                         await page.get_by_text("Verify").tap()
