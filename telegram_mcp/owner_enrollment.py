@@ -37,7 +37,7 @@ def _page(message, status=200):
         f"""<!doctype html><meta name="viewport" content="width=device-width">
     <title>Owner enrollment</title>
     <style>body{{font:18px/1.5 system-ui;margin:2rem auto;max-width:26rem;padding:0 1rem;
-    color:#183141}}button,input{{box-sizing:border-box;font:inherit;padding:.8rem;width:100%;
+    color:#183141;overflow-wrap:anywhere}}button,input{{box-sizing:border-box;font:inherit;padding:.8rem;width:100%;
     margin:.5rem 0;border-radius:.6rem;border:1px solid #678}}button{{background:#075b79;
     color:white}}button:last-child{{background:white;color:#075b79}}img{{max-width:100%}}</style>
     <h2>Owner enrollment</h2>{message}""",
