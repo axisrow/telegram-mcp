@@ -249,7 +249,8 @@ class _StartupFailure(RuntimeError):
                 "message": message,
                 "next_step": next_step,
                 "correlation_id": str(uuid4()),
-            }
+            },
+            ensure_ascii=False,
         )
 
 

@@ -126,6 +126,16 @@ def test_startup_diagnostic(monkeypatch, capsys, failure, stage, code):
     assert "expired" not in err.lower()
 
 
+def test_startup_diagnostic_preserves_unicode(monkeypatch):
+    message = "Нет соединения 🔌"
+    monkeypatch.setitem(runner._STARTUP_ERRORS, "connection_failed", (message, "Повторите позже"))
+
+    record = runner._StartupFailure("telegram_connect", "connection_failed").diagnostic()
+
+    assert message in record
+    assert json.loads(record)["message"] == message
+
+
 @pytest.mark.asyncio
 async def test_connect_authorized_client_uses_existing_session_without_interactive_start():
     client = _FakeClient(authorized=True)
