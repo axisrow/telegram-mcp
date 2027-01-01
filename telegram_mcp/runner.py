@@ -7,9 +7,12 @@ try:
 except UnsafeInstallationError as exc:
     raise SystemExit(str(exc)) from None
 
+import json
 import sqlite3
 import sys
-from telethon.errors import AuthKeyDuplicatedError, BotMethodInvalidError
+from uuid import uuid4
+
+from telethon.errors import AuthKeyDuplicatedError, BotMethodInvalidError, ServerError
 
 # Ensure sys.stderr is reconfigured for UTF-8 on Windows where possible
 if hasattr(sys.stderr, "reconfigure"):
@@ -205,8 +208,73 @@ async def _verify_expected_username(label: str, client) -> None:
     )
 
 
-class _NotAuthorized(RuntimeError):
-    """The session connects but was never logged in."""
+_STARTUP_ERRORS = {
+    "connection_refused": (
+        "The connection was refused.",
+        "Check the configured proxy and network route to Telegram.",
+    ),
+    "connection_failed": (
+        "The Telegram connection failed.",
+        "Check network connectivity and proxy settings, then retry.",
+    ),
+    "service_timeout": (
+        "The Telegram client operation timed out.",
+        "Check connectivity and retry later.",
+    ),
+    "service_unavailable": (
+        "Telegram reported a server error.",
+        "Retry later and check service availability if the error persists.",
+    ),
+    "authorization_unconfirmed": (
+        "Telegram session authorization could not be confirmed.",
+        "Retry, then check the configured session and log in outside MCP if needed.",
+    ),
+}
+
+
+class _StartupFailure(RuntimeError):
+    def __init__(self, stage: str, code: str, detail: str = ""):
+        super().__init__(detail or code)
+        self.stage = stage
+        self.code = code
+
+    def diagnostic(self) -> str:
+        # Never serialize the exception, account label or connection parameters.
+        message, next_step = _STARTUP_ERRORS[self.code]
+        return json.dumps(
+            {
+                "event": "telegram_startup_error",
+                "stage": self.stage,
+                "code": self.code,
+                "message": message,
+                "next_step": next_step,
+                "correlation_id": str(uuid4()),
+            },
+            ensure_ascii=False,
+        )
+
+
+def _startup_error_message(exc: Exception) -> str:
+    if isinstance(exc, _StartupFailure):
+        return exc.diagnostic()
+    return f"Error starting client: {exc}"
+
+
+async def _startup_call(stage, operation):
+    try:
+        return await operation()
+    except ConnectionRefusedError as exc:
+        raise _StartupFailure(stage, "connection_refused") from exc
+    except ConnectionError as exc:
+        raise _StartupFailure(stage, "connection_failed") from exc
+    except TimeoutError as exc:
+        raise _StartupFailure(stage, "service_timeout") from exc
+    except ServerError as exc:
+        raise _StartupFailure(stage, "service_unavailable") from exc
+
+
+class _NotAuthorized(_StartupFailure):
+    """The session connected but the authorization check returned false."""
 
 
 async def _connect_authorized_client(label, client) -> None:
@@ -231,7 +299,7 @@ async def _connect_authorized_client(label, client) -> None:
     max_attempts = 4
     for attempt in range(1, max_attempts + 1):
         try:
-            await client.connect()
+            await _startup_call("telegram_connect", client.connect)
             break
         except AuthKeyDuplicatedError:
             if attempt >= max_attempts:
@@ -251,16 +319,18 @@ async def _connect_authorized_client(label, client) -> None:
                 pass
             await asyncio.sleep(delay)
 
-    if await client.is_user_authorized():
+    if await _startup_call("telegram_authorization", client.is_user_authorized):
         await _verify_expected_username(label, client)
         return
 
     raise _NotAuthorized(
+        "telegram_authorization",
+        "authorization_unconfirmed",
         f"Telegram client '{label}' is not authorized. Interactive phone login "
         "is disabled for the MCP server because it runs over stdio. Generate a "
         "session string with `uv run session_string_generator.py`, then set "
         "TELEGRAM_SESSION_STRING or TELEGRAM_SESSION_STRING_<LABEL> in .env. "
-        "For existing file sessions, run the login outside the MCP server first."
+        "For existing file sessions, run the login outside the MCP server first.",
     )
 
 
@@ -349,8 +419,7 @@ async def _main() -> None:
     connection_tasks: list[asyncio.Task] = []
 
     try:
-        labels = ", ".join(clients.keys())
-        print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
+        print(f"Starting {len(clients)} Telegram client(s)...", file=sys.stderr)
         await asyncio.gather(*(_connect_or_skip(label, cl) for label, cl in list(clients.items())))
         labels = ", ".join(clients.keys())
 
@@ -435,7 +504,7 @@ async def _main() -> None:
 
         await _serve(transport)
     except Exception as e:
-        print(f"Error starting client: {e}", file=sys.stderr)
+        print(_startup_error_message(e), file=sys.stderr)
         if isinstance(e, sqlite3.OperationalError) and "database is locked" in str(e):
             print(
                 "Database lock detected. Please ensure no other instances are running.",

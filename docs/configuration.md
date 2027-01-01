@@ -36,6 +36,28 @@ for each process and configure a separate listening port for each one.
 
 See the [transport configuration](https://github.com/chigwell/telegram-mcp#transports) for the endpoint and client setup.
 
+### Telegram startup failures
+
+If Telegram connection or session authorization fails in one of the cases below,
+`telegram-mcp` exits with status 1 before serving MCP. Read stderr line by line
+and look for a JSON object with `event` equal to `telegram_startup_error`.
+Other stderr lines can be ordinary logs. The diagnostic leaves stdout free for JSON-RPC.
+
+| Code | Evidence |
+| --- | --- |
+| `connection_refused` | The client reported an explicit connection refusal. |
+| `connection_failed` | The connection failed without a specific refusal. |
+| `service_timeout` | A startup operation timed out. |
+| `service_unavailable` | Telegram returned a server error. |
+| `authorization_unconfirmed` | The session check returned false. This alone cannot establish expiration. |
+
+Use `stage` (`telegram_connect` or `telegram_authorization`) to locate the failed
+operation. Show the user `message` and `next_step`. Give the operator the
+`correlation_id` so they can find the same line in captured process stderr.
+Each failure gets a new ID. These records cover the server's Telegram client
+only. A failure before the server starts, such as SSH refusing a command,
+cannot produce this record.
+
 ## Tool and data access
 
 | Variable | What it controls |

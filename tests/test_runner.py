@@ -1,9 +1,13 @@
 import asyncio
+import json
 import os
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
+from telethon.errors import ServerError
 
 from telegram_mcp import runner
 import telegram_mcp.runtime as runtime_module
@@ -72,6 +76,64 @@ def _isolate_session_locks(tmp_path, monkeypatch):
     monkeypatch.delenv("TELEGRAM_SESSION_LOCK", raising=False)
     yield
     runner._session_locks.clear()
+
+
+@pytest.mark.parametrize(
+    "failure, stage, code",
+    [
+        (ConnectionRefusedError, "telegram_connect", "connection_refused"),
+        (ConnectionError, "telegram_connect", "connection_failed"),
+        (TimeoutError, "telegram_authorization", "service_timeout"),
+        (ServerError, "telegram_connect", "service_unavailable"),
+        (None, "telegram_authorization", "authorization_unconfirmed"),
+    ],
+)
+def test_startup_diagnostic(monkeypatch, capsys, failure, stage, code):
+    from main import main
+
+    client = _FakeClient(authorized=False)
+    if failure:
+        method = "connect" if stage == "telegram_connect" else "is_user_authorized"
+        error = (
+            ServerError(None, "private-endpoint")
+            if failure is ServerError
+            else failure("private-endpoint")
+        )
+        setattr(client, method, AsyncMock(side_effect=error))
+    monkeypatch.setattr(runner, "clients", {"private-label": client})
+    monkeypatch.setattr(runtime_module, "OPTIONAL_ACCOUNTS", set())
+    monkeypatch.setattr(runtime_module, "_apply_exposed_tools_mode", lambda: ([], []))
+    monkeypatch.setattr(sys, "argv", ["telegram-mcp", "--transport", "stdio"])
+    serve = AsyncMock()
+    monkeypatch.setattr(runner, "_serve", serve)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main()
+
+    assert exit_info.value.code == 1
+    serve.assert_not_awaited()
+    assert client.disconnected and not runner._session_locks
+    out, err = capsys.readouterr()
+    assert out == ""
+    records = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+    (event,) = records
+    assert event["event"] == "telegram_startup_error"
+    assert event["stage"] == stage
+    assert event["code"] == code
+    assert event["message"] and event["next_step"]
+    assert UUID(event["correlation_id"]).version == 4
+    assert "private-" not in err
+    assert "expired" not in err.lower()
+
+
+def test_startup_diagnostic_preserves_unicode(monkeypatch):
+    message = "Нет соединения 🔌"
+    monkeypatch.setitem(runner._STARTUP_ERRORS, "connection_failed", (message, "Повторите позже"))
+
+    record = runner._StartupFailure("telegram_connect", "connection_failed").diagnostic()
+
+    assert message in record
+    assert json.loads(record)["message"] == message
 
 
 @pytest.mark.asyncio
